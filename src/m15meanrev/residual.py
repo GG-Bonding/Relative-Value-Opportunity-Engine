@@ -39,6 +39,24 @@ class GapSeries:
             previous = day
 
 
+def residual_z(gap_pips: np.ndarray, *, min_history: int = 60, lookback: int = 252) -> np.ndarray:
+    """Z-score of each gap against earlier gaps only. The current gap is not in its own history."""
+    if min_history < 2 or lookback < 2:
+        raise ValueError("residual z history must cover at least two gaps")
+    z = np.full(len(gap_pips), np.nan)
+    for index in range(len(gap_pips)):
+        history = gap_pips[:index]
+        history = history[np.isfinite(history)]
+        if len(history) < min_history:
+            continue
+        sample = history[-lookback:]
+        deviation = float(sample.std(ddof=1))
+        if deviation < 1e-12 or not np.isfinite(gap_pips[index]):
+            continue
+        z[index] = (float(gap_pips[index]) - float(sample.mean())) / deviation
+    return z
+
+
 def walk_forward_gaps(
     daily: DailySeries,
     uk: dict[date, float],

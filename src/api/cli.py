@@ -104,6 +104,11 @@ def main(argv: list[str] | None = None) -> int:
     distance.add_argument("--output", default="artifacts/m15-distance-report.md")
     distance.add_argument("--trades", default="artifacts/m15-distance-trades.csv")
     distance.add_argument("--events", default="configs/uk-ez-releases.csv")
+    horizon = sub.add_parser("m15-horizon")
+    horizon.add_argument("--m15", required=True)
+    horizon.add_argument("--output", default="artifacts/m15-horizon-report.md")
+    horizon.add_argument("--trades", default="artifacts/m15-horizon-trades.csv")
+    horizon.add_argument("--events", default="configs/uk-ez-releases.csv")
 
     args = parser.parse_args(argv)
     if args.command == "mechanisms":
@@ -114,6 +119,8 @@ def main(argv: list[str] | None = None) -> int:
         return _m15_backtest(args)
     if args.command == "m15-distance":
         return _m15_distance(args)
+    if args.command == "m15-horizon":
+        return _m15_horizon(args)
     config = load_config(Path(args.config))
     if args.command == "ingest":
         if args.laboratory and args.jin10:
@@ -499,6 +506,43 @@ def _m15_distance(args: argparse.Namespace) -> int:
     text = write_distance_report(Path(args.output), Path(args.trades), trades, later_trades(trades), bars, gaps)
     print(text)
     return 0
+
+
+def _m15_horizon(args: argparse.Namespace) -> int:
+    import pickle
+    from datetime import UTC
+
+    import httpx
+
+    from forward.official_rates import download_de2y, download_uk2y_history
+    from m15meanrev.calendar import load_events
+    from m15meanrev.horizon import HorizonParams, later_trades, run_horizon_book
+    from m15meanrev.horizon_report import write_horizon_report
+    from m15meanrev.load import daily_from_m15, load_bars
+    from m15meanrev.residual import walk_forward_gaps
+
+    bars = load_bars(Path(args.m15))
+    uk, de = _rate_curves(httpx, pickle, download_uk2y_history, download_de2y)
+    gaps = walk_forward_gaps(daily_from_m15(bars), uk, de)
+    events = tuple(release.time.astimezone(UTC) for release in load_events(Path(args.events))) if args.events else ()
+    trades = run_horizon_book(bars, gaps, HorizonParams(), events)
+    text = write_horizon_report(Path(args.output), Path(args.trades), trades, later_trades(trades), bars)
+    print(text)
+    return 0
+
+
+def _rate_curves(httpx, pickle, download_uk, download_de):
+    cache = Path("/tmp/eurgbp-rates")
+    uk_path = cache / "uk2y.pkl"
+    de_path = cache / "de2y.pkl"
+    if uk_path.exists() and de_path.exists():
+        return pickle.loads(uk_path.read_bytes()), pickle.loads(de_path.read_bytes())
+    with httpx.Client(
+        timeout=180.0,
+        follow_redirects=True,
+        headers={"User-Agent": "relative-value-engine"},
+    ) as client:
+        return download_uk(client), download_de(client)
 
 
 def _clock_minute(value: str) -> int:
