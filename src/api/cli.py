@@ -99,6 +99,11 @@ def main(argv: list[str] | None = None) -> int:
     m15.add_argument("--timestamp-is-open", action="store_true")
     m15.add_argument("--source", default="")
     m15.add_argument("--events", default="", help="CSV of release_time_utc,currency,event,timing")
+    distance = sub.add_parser("m15-distance")
+    distance.add_argument("--m15", required=True)
+    distance.add_argument("--output", default="artifacts/m15-distance-report.md")
+    distance.add_argument("--trades", default="artifacts/m15-distance-trades.csv")
+    distance.add_argument("--events", default="configs/uk-ez-releases.csv")
 
     args = parser.parse_args(argv)
     if args.command == "mechanisms":
@@ -107,6 +112,8 @@ def main(argv: list[str] | None = None) -> int:
         return _m15_fetch(args)
     if args.command == "m15-backtest":
         return _m15_backtest(args)
+    if args.command == "m15-distance":
+        return _m15_distance(args)
     config = load_config(Path(args.config))
     if args.command == "ingest":
         if args.laboratory and args.jin10:
@@ -455,6 +462,42 @@ def _m15_backtest(args: argparse.Namespace) -> int:
         events=tuple(release.time for release in releases) if args.events else (),
     )
     print(output)
+    return 0
+
+
+def _m15_distance(args: argparse.Namespace) -> int:
+    import pickle
+    from datetime import UTC
+
+    import httpx
+
+    from forward.official_rates import download_de2y, download_uk2y_history
+    from m15meanrev.calendar import load_events
+    from m15meanrev.distance import DistanceParams, later_trades, run_distance_book
+    from m15meanrev.distance_report import write_distance_report
+    from m15meanrev.load import daily_from_m15, load_bars
+    from m15meanrev.residual import walk_forward_gaps
+
+    bars = load_bars(Path(args.m15))
+    cache = Path("/tmp/eurgbp-rates")
+    uk_path = cache / "uk2y.pkl"
+    de_path = cache / "de2y.pkl"
+    if uk_path.exists() and de_path.exists():
+        uk = pickle.loads(uk_path.read_bytes())
+        de = pickle.loads(de_path.read_bytes())
+    else:
+        with httpx.Client(
+            timeout=180.0,
+            follow_redirects=True,
+            headers={"User-Agent": "relative-value-engine"},
+        ) as client:
+            uk = download_uk2y_history(client)
+            de = download_de2y(client)
+    gaps = walk_forward_gaps(daily_from_m15(bars), uk, de)
+    events = tuple(release.time.astimezone(UTC) for release in load_events(Path(args.events))) if args.events else ()
+    trades = run_distance_book(bars, gaps, DistanceParams(), events)
+    text = write_distance_report(Path(args.output), Path(args.trades), trades, later_trades(trades), bars, gaps)
+    print(text)
     return 0
 
 
