@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import csv
-from collections import Counter
+from collections import Counter, defaultdict
 from pathlib import Path
 
 from m15meanrev.horizon import LATER_SAMPLE_FROM, HorizonTrade
@@ -44,6 +44,8 @@ def write_horizon_report(
         "",
         _reasons(later),
         "",
+        _years(trades),
+        "",
         "## 后段之前",
         "",
         _table(summarize(earlier, first, LATER_SAMPLE_FROM)),
@@ -78,6 +80,22 @@ def _table(summary) -> str:
     )
     lines = ["| 指标 | 值 |", "| --- | --- |"]
     lines.extend(f"| {name} | {value} |" for name, value in rows)
+    return "\n".join(lines)
+
+
+def _years(trades: list[HorizonTrade]) -> str:
+    buckets: dict[int, list[HorizonTrade]] = defaultdict(list)
+    for trade in trades:
+        buckets[trade.signal_time.year].append(trade)
+    lines = [
+        "按信号年份。2023 和 2024 没有空头极端价差，所以没有成交。",
+        "",
+        "| 年 | 笔数 | 平均盈亏（点） | 净盈亏（点） |",
+        "| --- | --- | --- | --- |",
+    ]
+    for year in sorted(buckets):
+        pnl = [trade.pnl_pips for trade in buckets[year]]
+        lines.append(f"| {year} | {len(pnl)} | {sum(pnl) / len(pnl):.2f} | {sum(pnl):.2f} |")
     return "\n".join(lines)
 
 
