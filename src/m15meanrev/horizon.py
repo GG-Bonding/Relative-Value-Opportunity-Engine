@@ -15,6 +15,7 @@ next horizon in the existing forward list. The 2023-01-01 sample is scored after
 
 from __future__ import annotations
 
+from bisect import bisect_right
 from dataclasses import dataclass
 from datetime import UTC, date, datetime
 
@@ -89,6 +90,8 @@ class _Position:
     gap_pips: float
     residual_z: float
     target_day: date
+    target_price: float | None = None
+    entry_rate: float | None = None
     exit_fill_index: int | None = None
     exit_reason: str | None = None
 
@@ -231,11 +234,16 @@ def run_open_book(
     gaps: GapSeries,
     params: HorizonParams | None = None,
     events: tuple[datetime, ...] = (),
+    rates: dict[date, float] | None = None,
+    convergence_fraction: float = 0.30,
+    rate_invalidation: float = 0.25,
 ) -> list[HorizonTrade]:
     """Enter at the next session open after the gap day itself printed an excessive bar.
 
-    The 1.80 return z is known at that day's close. It does not delay the fill until a
-    later spike. There is no fixed pip stop. The position is still one at a time.
+    The 1.80 return z is known at that day's close. Take profit is 30% of the way from
+    that close toward fair value. A short is also closed when UK2Y-DE2Y has narrowed by
+    0.25 since entry, using only a curve already published by 18:00 London. The 40 pip
+    stop and the five-session horizon stay.
     """
     chosen = params or HorizonParams()
     times = [stamp.astimezone(UTC) for stamp in bars.time]
@@ -271,6 +279,7 @@ def run_open_book(
             first_session[day] = index
     spread = chosen.spread_pips * chosen.pip
     slippage = chosen.slippage_pips * chosen.pip
+    rate_clock, rate_levels = _published_rates(rates)
     trades: list[HorizonTrade] = []
     position: _Position | None = None
     count = len(times)
@@ -290,6 +299,11 @@ def run_open_book(
             reasons: list[str] = []
             if float(closes[index]) - position.entry_price >= chosen.stop_pips * chosen.pip:
                 reasons.append("STOP")
+            if position.target_price is not None and float(closes[index]) <= position.target_price:
+                reasons.append("GAP")
+            latest = _latest_rate(times[index], rate_clock, rate_levels)
+            if _rate_invalid(position.entry_rate, latest, rate_invalidation):
+                reasons.append("RATE")
             if nxt is not None and _flatten_before_event(position.entry_time, nxt, event_times):
                 reasons.append("EVENT")
             if reasons and index + 1 < count:
@@ -329,6 +343,9 @@ def run_open_book(
         if target_index >= len(gaps.day):
             continue
         signal_index = int(confirm_at[slot])
+        gap_day = gaps.day[slot]
+        yesterday_close = float(gaps.close[slot])
+        fair = float(gaps.fair[slot])
         position = _Position(
             signal_index,
             index,
@@ -338,8 +355,35 @@ def run_open_book(
             gap,
             score,
             gaps.day[target_index],
+            target_price=fair + (1.0 - convergence_fraction) * (yesterday_close - fair),
+            entry_rate=None if rates is None else rates.get(gap_day),
         )
     return trades
+
+
+def _published_rates(rates: dict[date, float] | None) -> tuple[list[datetime], list[float]]:
+    if not rates:
+        return [], []
+    from forward.official_rates import _known_at
+
+    ordered = sorted(rates)
+    return [_known_at(day) for day in ordered], [float(rates[day]) for day in ordered]
+
+
+def _latest_rate(when: datetime, known_at: list[datetime], levels: list[float]) -> float | None:
+    if not known_at:
+        return None
+    pos = bisect_right(known_at, when) - 1
+    if pos < 0:
+        return None
+    return levels[pos]
+
+
+def _rate_invalid(entry_rate: float | None, current: float | None, threshold: float) -> bool:
+    """A short is invalidated when UK2Y-DE2Y has narrowed by more than the threshold."""
+    if entry_rate is None or current is None:
+        return False
+    return current - entry_rate < -threshold
 
 
 def later_trades(trades: list[HorizonTrade], start: date = LATER_SAMPLE_FROM) -> list[HorizonTrade]:

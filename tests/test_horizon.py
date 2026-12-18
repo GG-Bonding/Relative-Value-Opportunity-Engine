@@ -70,6 +70,36 @@ def test_open_book_uses_the_gap_day_confirmation_and_the_next_session_open() -> 
     assert run_open_book(flat, gaps, _params()) == []
 
 
+def test_narrower_rate_spread_invalidates_the_short_only_after_it_is_published() -> None:
+    gaps = _gaps()
+    bars = _span(datetime(2020, 6, 8, 10, 0, tzinfo=UTC), datetime(2020, 6, 15, 12, 0, tzinfo=UTC))
+    bars.close[9] = 0.854
+    bars.open[10] = 0.854
+    rates = {day: 1.0 for day in gaps.day}
+    rates[date(2020, 6, 9)] = 0.6
+    trades = run_open_book(bars, gaps, _params(), rates=rates)
+    assert len(trades) == 1
+    assert "RATE" in trades[0].exit_reason
+    assert trades[0].entry_time == datetime(2020, 6, 9, 6, 45, tzinfo=UTC)
+    assert trades[0].exit_time >= datetime(2020, 6, 9, 17, 0, tzinfo=UTC)
+
+
+def test_thirty_percent_of_the_gap_takes_profit() -> None:
+    gaps = _gaps()
+    bars = _span(datetime(2020, 6, 8, 10, 0, tzinfo=UTC), datetime(2020, 6, 15, 12, 0, tzinfo=UTC))
+    bars.close[9] = 0.854
+    bars.open[10] = 0.854
+    entry_at = datetime(2020, 6, 9, 7, 0, tzinfo=UTC)
+    for index, stamp in enumerate(bars.time):
+        if stamp > entry_at:
+            bars.close[index] = 0.848
+            bars.open[index] = 0.848
+    trades = run_open_book(bars, gaps, _params())
+    assert len(trades) == 1
+    assert trades[0].exit_reason == "GAP"
+    assert trades[0].exit_time < datetime(2020, 6, 10, tzinfo=UTC)
+
+
 def test_open_book_stop_exits_before_the_horizon() -> None:
     gaps = _gaps()
     bars = _span(datetime(2020, 6, 8, 10, 0, tzinfo=UTC), datetime(2020, 6, 15, 12, 0, tzinfo=UTC))

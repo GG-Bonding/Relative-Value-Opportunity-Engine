@@ -111,8 +111,8 @@ def main(argv: list[str] | None = None) -> int:
     horizon.add_argument("--events", default="configs/uk-ez-releases.csv")
     opened = sub.add_parser("m15-open")
     opened.add_argument("--m15", required=True)
-    opened.add_argument("--output", default="artifacts/m15-open-stop-report.md")
-    opened.add_argument("--trades", default="artifacts/m15-open-stop-trades.csv")
+    opened.add_argument("--output", default="artifacts/m15-open-rate-report.md")
+    opened.add_argument("--trades", default="artifacts/m15-open-rate-trades.csv")
     opened.add_argument("--events", default="configs/uk-ez-releases.csv")
 
     args = parser.parse_args(argv)
@@ -554,19 +554,21 @@ def _m15_open(args: argparse.Namespace) -> int:
     bars = load_bars(Path(args.m15))
     uk, de = _rate_curves(httpx, pickle, download_uk2y_history, download_de2y)
     gaps = walk_forward_gaps(daily_from_m15(bars), uk, de)
+    rates = {day: float(uk[day]) - float(de[day]) for day in gaps.day if day in uk and day in de}
     events = tuple(release.time.astimezone(UTC) for release in load_events(Path(args.events))) if args.events else ()
-    trades = run_open_book(bars, gaps, HorizonParams(), events)
+    trades = run_open_book(bars, gaps, HorizonParams(), events, rates=rates)
     text = write_horizon_report(
         Path(args.output),
         Path(args.trades),
         trades,
         later_trades(trades),
         bars,
-        title="# EURGBP 五段持仓：下一时段开盘进场，40 pip 止损",
+        title="# EURGBP 五段持仓：30% 止盈，利差收窄认错",
         rule=(
-            "价差日收盘前，时段内已有 M15 收益 z ≥ 1.80。下一对齐交易日的时段开盘做空。"
+            "入场与上一本相同：价差日已有 M15 收益 z ≥ 1.80，下一时段开盘做空，"
             "价差 ≥ 12 pip，价差 z ≥ 1.5。负价差不开多。"
-            "40 pip 止损来自原来的出场配置；2023 年前的路径重放里，它把平均盈亏从 +14 pip 提到 +24 pip。"
+            "止盈是价差收回 30%。UK2Y−DE2Y 比进场时收窄超过 0.25 个点，下一根开盘认错。"
+            "曲线要到伦敦 18:00 才算已知。40 pip 止损和第五个对齐交易日仍在。"
             "往返成本是 1.2 pip 点差加每边 0.2 pip 滑点。"
         ),
     )
