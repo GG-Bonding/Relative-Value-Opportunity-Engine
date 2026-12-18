@@ -226,6 +226,117 @@ def run_horizon_book(
     return trades
 
 
+def run_open_book(
+    bars: BarSeries,
+    gaps: GapSeries,
+    params: HorizonParams | None = None,
+    events: tuple[datetime, ...] = (),
+) -> list[HorizonTrade]:
+    """Enter at the next session open after the gap day itself printed an excessive bar.
+
+    The 1.80 return z is known at that day's close. It does not delay the fill until a
+    later spike. There is no fixed pip stop. The position is still one at a time.
+    """
+    chosen = params or HorizonParams()
+    times = [stamp.astimezone(UTC) for stamp in bars.time]
+    opens = np.asarray(bars.open, dtype=np.float64)
+    closes = np.asarray(bars.close, dtype=np.float64)
+    z_return = rolling_return_z(closes, chosen.n_short)
+    z_gap = residual_z(gaps.gap_pips, min_history=chosen.residual_min_history, lookback=chosen.residual_lookback)
+    bar_dates = [stamp.date() for stamp in times]
+    gap_index = align_previous_trading_day(bar_dates, gaps.day, np.arange(len(gaps.day), dtype=np.float64))
+    gap_pips = align_previous_trading_day(bar_dates, gaps.day, gaps.gap_pips)
+    gap_z = align_previous_trading_day(bar_dates, gaps.day, z_gap)
+    tradable = session_mask(times, chosen.session_start_minute, chosen.session_end_minute)
+    windows = _entry_windows((), events)
+    blocked = blacklist_mask(times, windows)
+    open_times = [_open_time(stamp, chosen.bar_minutes) for stamp in times]
+    event_times = tuple(sorted(stamp.astimezone(UTC) for stamp in events))
+    gap_slot = {day: index for index, day in enumerate(gaps.day)}
+    confirmed = np.zeros(len(gaps.day), dtype=bool)
+    confirm_z = np.full(len(gaps.day), np.nan)
+    confirm_at = np.full(len(gaps.day), -1, dtype=int)
+    for index, day in enumerate(bar_dates):
+        slot = gap_slot.get(day)
+        if slot is None or not bool(tradable[index]):
+            continue
+        z_value = float(z_return[index])
+        if np.isfinite(z_value) and z_value >= chosen.z_entry and not bool(confirmed[slot]):
+            confirmed[slot] = True
+            confirm_z[slot] = z_value
+            confirm_at[slot] = index
+    first_session: dict[date, int] = {}
+    for index, day in enumerate(bar_dates):
+        if day not in first_session and bool(tradable[index]):
+            first_session[day] = index
+    spread = chosen.spread_pips * chosen.pip
+    slippage = chosen.slippage_pips * chosen.pip
+    trades: list[HorizonTrade] = []
+    position: _Position | None = None
+    count = len(times)
+    for index in range(count):
+        if position is not None and position.exit_fill_index == index:
+            trades.append(_trade(times, opens, closes, position, index, spread, slippage, chosen, at_open=True))
+            position = None
+            continue
+        if position is not None and bar_dates[index] >= position.target_day:
+            trades.append(
+                _trade(times, opens, closes, position, index, spread, slippage, chosen, at_open=True, reason="HORIZON")
+            )
+            position = None
+            continue
+        if position is not None and index >= position.fill_index:
+            nxt = open_times[index + 1] if index + 1 < count else None
+            if nxt is not None and _flatten_before_event(position.entry_time, nxt, event_times) and index + 1 < count:
+                position.exit_fill_index = index + 1
+                position.exit_reason = "EVENT"
+                continue
+            if index == count - 1:
+                trades.append(
+                    _trade(
+                        times,
+                        opens,
+                        closes,
+                        position,
+                        index,
+                        spread,
+                        slippage,
+                        chosen,
+                        at_open=False,
+                        reason="END_OF_SAMPLE",
+                    )
+                )
+                position = None
+            continue
+        if index != first_session.get(bar_dates[index]) or bool(blocked[index]):
+            continue
+        previous = float(gap_index[index])
+        gap = float(gap_pips[index])
+        score = float(gap_z[index])
+        if not (np.isfinite(previous) and np.isfinite(gap) and np.isfinite(score)):
+            continue
+        slot = int(previous)
+        if slot < 0 or slot >= len(gaps.day) or not bool(confirmed[slot]):
+            continue
+        if gap < chosen.min_gap_pips or score < chosen.residual_z_entry:
+            continue
+        target_index = slot + chosen.hold_sessions
+        if target_index >= len(gaps.day):
+            continue
+        signal_index = int(confirm_at[slot])
+        position = _Position(
+            signal_index,
+            index,
+            open_times[index],
+            entry_fill("SHORT", float(opens[index]), spread, slippage, "bid"),
+            float(confirm_z[slot]),
+            gap,
+            score,
+            gaps.day[target_index],
+        )
+    return trades
+
+
 def later_trades(trades: list[HorizonTrade], start: date = LATER_SAMPLE_FROM) -> list[HorizonTrade]:
     return [trade for trade in trades if trade.signal_time.date() >= start]
 

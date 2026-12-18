@@ -7,7 +7,7 @@ from datetime import UTC, date, datetime, timedelta
 import numpy as np
 import pytest
 
-from m15meanrev.horizon import HorizonParams, run_horizon_book
+from m15meanrev.horizon import HorizonParams, run_horizon_book, run_open_book
 from m15meanrev.load import BarSeries
 from m15meanrev.residual import GapSeries, residual_z
 
@@ -51,6 +51,25 @@ def test_a_mild_or_negative_gap_does_not_open_a_long() -> None:
     assert run_horizon_book(down, cheap, _params()) == []
 
 
+def test_open_book_uses_the_gap_day_confirmation_and_the_next_session_open() -> None:
+    gaps = _gaps()
+    bars = _span(datetime(2020, 6, 8, 10, 0, tzinfo=UTC), datetime(2020, 6, 15, 12, 0, tzinfo=UTC))
+    # The excessive bar is on the gap day. The entry day is flat.
+    bars.close[9] = 0.854
+    bars.open[10] = 0.854
+    trades = run_open_book(bars, gaps, _params())
+    assert len(trades) == 1
+    trade = trades[0]
+    assert trade.direction == "SHORT"
+    assert trade.gap_pips == pytest.approx(30.0)
+    assert trade.signal_time.date().isoformat() == "2020-06-08"
+    assert trade.entry_time == datetime(2020, 6, 9, 6, 45, tzinfo=UTC)
+    assert trade.exit_reason == "HORIZON"
+    assert trade.entry_return_z >= 1.80
+    flat = _span(datetime(2020, 6, 8, 10, 0, tzinfo=UTC), datetime(2020, 6, 15, 12, 0, tzinfo=UTC))
+    assert run_open_book(flat, gaps, _params()) == []
+
+
 def test_stop_exits_before_the_horizon() -> None:
     bars = _bars(jump=0.004, after=0.86)
     trades = run_horizon_book(bars, _gaps(), _params())
@@ -80,6 +99,23 @@ def _weekdays(start: date, count: int) -> list[date]:
             days.append(cursor)
         cursor += timedelta(days=1)
     return days
+
+
+def _span(start: datetime, end: datetime) -> BarSeries:
+    times: list[datetime] = []
+    cursor = start
+    while cursor <= end:
+        times.append(cursor)
+        cursor += timedelta(minutes=15)
+    close = np.full(len(times), 0.85)
+    opened = np.concatenate([close[:1], close[:-1]])
+    return BarSeries(
+        time=times,
+        open=opened,
+        high=np.maximum(opened, close),
+        low=np.minimum(opened, close),
+        close=close,
+    )
 
 
 def _bars(jump: float = 0.004, after: float | None = None) -> BarSeries:

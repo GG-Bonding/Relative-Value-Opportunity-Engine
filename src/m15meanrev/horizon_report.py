@@ -22,19 +22,24 @@ def write_horizon_report(
     trades: list[HorizonTrade],
     later: list[HorizonTrade],
     bars: BarSeries,
+    *,
+    title: str = "# EURGBP 五段持仓：极端利率价差 + M15 确认",
+    rule: str = (
+        "上一交易日价差 ≥ 12 pip，且相对更早价差的 z ≥ 1.5，M15 收益 z ≥ 1.80 才做空。"
+        "负价差不开多。止损 40 pip。往返成本是 1.2 pip 点差加每边 0.2 pip 滑点。"
+    ),
 ) -> str:
     earlier = [trade for trade in trades if trade.signal_time.date() < LATER_SAMPLE_FROM]
     first = bars.time[0].date()
     last = bars.time[-1].date()
     lines = [
-        "# EURGBP 五段持仓：极端利率价差 + M15 确认",
+        title,
         "",
         f"**{NO_LOOKAHEAD}**",
         "",
         "门槛在看后段结果之前冻结。设计样本只用 2023-01-01 之前的价差衰减：",
         "1 个对齐交易日的毛衰减盖不住 1.6 pip 成本，已有的下一档期限是 5 个对齐交易日。",
-        "上一交易日价差 ≥ 12 pip，且相对更早价差的 z ≥ 1.5，M15 收益 z ≥ 1.80 才做空。",
-        "负价差不开多。止损 40 pip。往返成本是 1.2 pip 点差加每边 0.2 pip 滑点。",
+        rule,
         "",
         f"- M15：{len(bars.time)} 根，{bars.time[0].isoformat()} → {bars.time[-1].isoformat()}",
         "",
@@ -88,7 +93,7 @@ def _years(trades: list[HorizonTrade]) -> str:
     for trade in trades:
         buckets[trade.signal_time.year].append(trade)
     lines = [
-        "按信号年份。2023 和 2024 没有空头极端价差，所以没有成交。",
+        "按信号年份。",
         "",
         "| 年 | 笔数 | 平均盈亏（点） | 净盈亏（点） |",
         "| --- | --- | --- | --- |",

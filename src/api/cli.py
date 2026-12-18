@@ -109,6 +109,11 @@ def main(argv: list[str] | None = None) -> int:
     horizon.add_argument("--output", default="artifacts/m15-horizon-report.md")
     horizon.add_argument("--trades", default="artifacts/m15-horizon-trades.csv")
     horizon.add_argument("--events", default="configs/uk-ez-releases.csv")
+    opened = sub.add_parser("m15-open")
+    opened.add_argument("--m15", required=True)
+    opened.add_argument("--output", default="artifacts/m15-open-report.md")
+    opened.add_argument("--trades", default="artifacts/m15-open-trades.csv")
+    opened.add_argument("--events", default="configs/uk-ez-releases.csv")
 
     args = parser.parse_args(argv)
     if args.command == "mechanisms":
@@ -121,6 +126,8 @@ def main(argv: list[str] | None = None) -> int:
         return _m15_distance(args)
     if args.command == "m15-horizon":
         return _m15_horizon(args)
+    if args.command == "m15-open":
+        return _m15_open(args)
     config = load_config(Path(args.config))
     if args.command == "ingest":
         if args.laboratory and args.jin10:
@@ -527,6 +534,41 @@ def _m15_horizon(args: argparse.Namespace) -> int:
     events = tuple(release.time.astimezone(UTC) for release in load_events(Path(args.events))) if args.events else ()
     trades = run_horizon_book(bars, gaps, HorizonParams(), events)
     text = write_horizon_report(Path(args.output), Path(args.trades), trades, later_trades(trades), bars)
+    print(text)
+    return 0
+
+
+def _m15_open(args: argparse.Namespace) -> int:
+    import pickle
+    from datetime import UTC
+
+    import httpx
+
+    from forward.official_rates import download_de2y, download_uk2y_history
+    from m15meanrev.calendar import load_events
+    from m15meanrev.horizon import HorizonParams, later_trades, run_open_book
+    from m15meanrev.horizon_report import write_horizon_report
+    from m15meanrev.load import daily_from_m15, load_bars
+    from m15meanrev.residual import walk_forward_gaps
+
+    bars = load_bars(Path(args.m15))
+    uk, de = _rate_curves(httpx, pickle, download_uk2y_history, download_de2y)
+    gaps = walk_forward_gaps(daily_from_m15(bars), uk, de)
+    events = tuple(release.time.astimezone(UTC) for release in load_events(Path(args.events))) if args.events else ()
+    trades = run_open_book(bars, gaps, HorizonParams(), events)
+    text = write_horizon_report(
+        Path(args.output),
+        Path(args.trades),
+        trades,
+        later_trades(trades),
+        bars,
+        title="# EURGBP 五段持仓：极端价差日确认后，下一时段开盘进场",
+        rule=(
+            "价差日收盘前，时段内已有 M15 收益 z ≥ 1.80。下一对齐交易日的时段开盘做空。"
+            "价差 ≥ 12 pip，价差 z ≥ 1.5。负价差不开多。没有固定点止损。"
+            "往返成本是 1.2 pip 点差加每边 0.2 pip 滑点。"
+        ),
+    )
     print(text)
     return 0
 
