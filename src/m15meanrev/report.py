@@ -15,13 +15,14 @@ from m15meanrev.load import BarSeries, DailySeries
 from m15meanrev.metrics import PeriodRow, Summary, breakdown, hold_histogram, summarize
 from m15meanrev.signals import rolling_return_z
 
-Z_GRID = (1.5, 2.0, 2.5, 3.0)
-N_GRID = (8, 16, 20, 32, 48)
-T_GRID = (30, 45, 60, 90, 120)
+Z_GRID = (1.8, 2.0, 2.5)
+N_GRID = (32, 96)
+T_GRID = (60,)
 
 NO_LOOKAHEAD = (
-    "不含未来函数：日线过滤用上一交易日的 price_z_60（窗口含该日收盘，ddof=1）；"
-    "信号和成交只用已经收盘的 M15 bar。return_z 的窗口含当前 bar，不含下一根。"
+    "不含未来函数。日线过滤用上一完整交易日收盘的 price_z_60（窗口含该日收盘，ddof=1），"
+    "当天未收盘的日线不参与。M15 信号在已收盘 bar 上计算，成交在下一根开盘。"
+    "收益 z 与 ATR 的窗口含当前 bar，不含下一根。"
 )
 
 
@@ -56,14 +57,17 @@ def write_report(
     params: StrategyParams | None = None,
     blacklist: tuple[tuple[datetime, datetime], ...] = (),
     calendar_note: str = "",
+    events: tuple[datetime, ...] = (),
 ) -> str:
     """Write the markdown report and the full trade blotter. Returns the markdown."""
     chosen = params or StrategyParams()
-    base = run_backtest(bars, daily, chosen, blacklist)
-    off = run_backtest(bars, daily, replace(chosen, long_filter="off"), blacklist)
-    strict = run_backtest(bars, daily, replace(chosen, long_filter="strict"), blacklist)
-    wider = run_backtest(bars, daily, replace(chosen, spread_pips=2.0), blacklist)
-    open_book = run_backtest(bars, daily, chosen, ()) if blacklist else None
+    base = run_backtest(bars, daily, chosen, blacklist, events=events)
+    off = run_backtest(bars, daily, replace(chosen, short_filter="off"), blacklist, events=events)
+    strict = run_backtest(bars, daily, replace(chosen, short_filter="strict"), blacklist, events=events)
+    wider = run_backtest(bars, daily, replace(chosen, spread_pips=1.5), blacklist, events=events)
+    tighter = run_backtest(bars, daily, replace(chosen, spread_pips=1.0), blacklist, events=events)
+    blocked = bool(blacklist) or bool(events)
+    open_book = run_backtest(bars, daily, chosen, (), events=()) if blocked else None
     first_day = bars.time[0].date()
     last_day = bars.time[-1].date()
     text = render(
@@ -74,9 +78,10 @@ def write_report(
         summarize(off, first_day, last_day),
         summarize(strict, first_day, last_day),
         summarize(wider, first_day, last_day),
+        summarize(tighter, first_day, last_day),
         breakdown(base, first_day, last_day, "year"),
         breakdown(base, first_day, last_day, "month"),
-        _sensitivity(bars, daily, chosen, blacklist),
+        _sensitivity(bars, daily, chosen, blacklist, events),
         trades_path,
         None if open_book is None else summarize(open_book, first_day, last_day),
         calendar_note,
@@ -95,6 +100,7 @@ def render(
     filter_off: Summary,
     strict: Summary,
     wider_spread: Summary,
+    tighter_spread: Summary,
     years: list[PeriodRow],
     months: list[PeriodRow],
     sensitivity: dict[str, list[tuple[str, Summary]]],
@@ -107,7 +113,9 @@ def render(
         "",
         f"**{NO_LOOKAHEAD}**",
         "",
-        "这是独立于日频 ridge 公允价值引擎的一本书。入场扳机是已收盘 M15 的对数收益 z。日线 price_z 只决定能不能做多。",
+        "这是独立于日频 ridge 公允价值引擎的一本书。默认只做空。"
+        "入场扳机是已收盘 M15 的对数收益 z，门槛 1.80。"
+        "日线 price_z 只过滤能不能做空，不是开仓理由，也不做多。",
         "",
         "## 规则",
         "",
@@ -116,22 +124,32 @@ def render(
         f"- 时间：{info.timestamp_note}",
         f"- close sha256：`{info.close_sha256}`",
         (
-            f"- 基准参数：Z_entry={params.z_entry:g}，N_short={params.n_short}，"
-            f"T_max={params.t_max_minutes} 分钟，price_z 窗口={params.price_z_window}"
+            f"- 基准参数：return_z_short 入场 ≥ {params.z_entry:g}，出场 ≤ {params.z_exit:g}，"
+            f"N_short={params.n_short}，T_max={params.t_max_minutes} 分钟，"
+            f"ATR{params.atr_period} × {params.atr_mult:g}，price_z 窗口={params.price_z_window}"
         ),
         (
-            f"- 会话：周一至周五，bar 收盘 UTC [{_hhmm(params.session_start_minute)}, "
-            f"{_hhmm(params.session_end_minute)})。出场不受会话限制。"
+            f"- 会话：周一至周五，信号 bar 收盘 UTC [{_hhmm(params.session_start_minute)}, "
+            f"{_hhmm(params.session_end_minute)})，对应上海时间 15:00–23:00。亚洲早盘不开新仓。出场不受会话限制。"
         ),
         _blacklist_rule(open_book is not None, calendar_note),
-        "- 多头过滤开启（loose）：上一交易日 price_z_60 缺失，或小于 0，则不做多。做空始终允许。",
-        "- 多头过滤关闭：多空都由 return_z 决定。严格变体要求 price_z_60 ≥ -1，单独一行对照。",
-        "- 出场 REVERSION：后来的收盘价回到冲击前一根 bar 的收盘。",
-        "- 出场 TIME：持仓分钟达到 T_max。同一根 bar 先平仓，不再开新仓。样本结束仍持仓的，记 END_OF_SAMPLE。",
-        "- 不用 high/low 做出场。影线在收盘前不可成交，收盘后也不用它改写信号。",
-        f"- 价格类型：{params.price_side}。往返点差 {params.spread_pips:g} 点（1 点 = {params.pip}）。"
-        + ("买在 ask = bid + 点差，卖在 bid。" if params.price_side == "bid" else "中间价每边付一半点差。"),
-        "- 点差是固定假设，不是逐笔买卖价。EURGBP 日波大约 0.1%–0.2%，这个成本相对目标盈利很大。",
+        "- 做空过滤默认宽松：上一完整交易日 price_z_60 必须 < 0。缺失则不做。严格对照要求 < -1。",
+        "- allow_long = false。负的价格 z、负的收益 z 都不会开多。",
+        "- 出场 Z_EXIT：持仓中某根已收盘 bar 的 return_z_short ≤ 0.40。",
+        "- 出场 TIME：持仓达到 T_max。出场 STOP：收盘亏损 ≥ ATR 倍数。出场 EVENT：下一开盘已进入事件前 30 分钟。",
+        "- 信号在收盘确认，成交在下一根开盘。平仓成交的那根 bar 不再开新仓。",
+        "- 样本结束仍持仓的，记 END_OF_SAMPLE，按最后收盘价平。",
+        "- 止损用收盘相对进场价的亏损，不用影线成交。影线只进入 True Range。",
+        (
+            f"- 价格类型：{params.price_side}。往返点差 {params.spread_pips:g} 点，"
+            f"每边滑点 {params.slippage_pips:g} 点（1 点 = {params.pip}）。"
+        )
+        + (
+            "空单卖在 bid 减滑点，回补在 ask 加滑点。"
+            if params.price_side == "bid"
+            else "中间价每边付一半点差，再加不利滑点。"
+        ),
+        "- 点差取规格里 1.0–1.5 点的中位 1.2，并另报 1.0 与 1.5。这是固定假设，不是逐笔买卖价。",
         "",
         "## 1. 交易明细",
         "",
@@ -152,9 +170,12 @@ def render(
         "盈亏比 = 平均盈利 / 平均亏损的绝对值。利润因子 = 盈利合计 / 亏损合计的绝对值。",
         "胜率只计 pnl > 0。最大回撤是累计净点从峰值到谷值的落差。",
         "",
-        f"同一本账把往返点差改成 2.0 点后，净盈亏 {_num(wider_spread.net_pips)} 点，"
-        f"胜率 {_pct(wider_spread.win_rate)}，利润因子 {_num(wider_spread.profit_factor)}，"
-        f"按日 Sharpe {_num(wider_spread.sharpe_daily)}。",
+        (
+            f"同一本账把往返点差改成 1.0 点后，净盈亏 {_num(tighter_spread.net_pips)} 点，"
+            f"胜率 {_pct(tighter_spread.win_rate)}。改成 1.5 点后，净盈亏 {_num(wider_spread.net_pips)} 点，"
+            f"胜率 {_pct(wider_spread.win_rate)}，利润因子 {_num(wider_spread.profit_factor)}，"
+            f"按日 Sharpe {_num(wider_spread.sharpe_daily)}。滑点仍是每边 {params.slippage_pips:g} 点。"
+        ),
         "",
         "## 3. 按年 / 按月",
         "",
@@ -164,16 +185,18 @@ def render(
         "",
         _period_table(months),
         "",
-        "## 4. 仅空过滤开启 vs 关闭",
+        "## 4. 做空的日线过滤",
         "",
-        "开启 = loose：price_z_60 < 0 或缺失时不做多。关闭 = 多空都做。做空两边都允许。参数除过滤外与基准相同。",
+        "三列都是只做空。宽松 = 上一交易日 price_z_60 < 0。关闭 = 不看价格 z。严格 = price_z_60 < -1。",
+        "价格 z 不是多单条件。",
         "",
         _filter_table(base, filter_off, strict),
         "",
-        *_blackout_section(base, open_book, params.spread_pips),
+        *_blackout_section(base, open_book, params.spread_pips + 2.0 * params.slippage_pips),
         "## 5. 参数敏感性",
         "",
-        "Z_entry × N_short 固定 T_max 为基准值，过滤开启。格子里是：笔数 / 净点 / 胜率 / 平均持仓分钟。",
+        "下面的格子只作记录，不据此改 1.80、N_short=32 或 T_max。格子里没有 0.50。",
+        "Z_entry × N_short 固定 T_max 为基准值，过滤与基准相同。格子里是：笔数 / 净点 / 胜率 / 平均持仓分钟。",
         *(
             ["格子用的是黑名单打开后的账，只作记录，不据此改 Z_entry、N_short 或 T_max。"]
             if open_book is not None
@@ -195,7 +218,8 @@ def render(
         NO_LOOKAHEAD,
         "",
         "日线 price_z 在日期 D 上用到 D 的收盘，但从下一交易日的 bar 才生效。",
-        "M15 信号在 bar i 收盘时计算。改 bar i+1 的收盘不会改变 bar i 的 z 或成交价。",
+        "M15 信号在 bar i 收盘时计算，成交价是 bar i+1 的开盘。",
+        "改 bar i+1 的收盘不会改变 bar i 的 z，也不会改变这笔的进场价。",
         "",
     ]
     return "\n".join(lines)
@@ -206,6 +230,7 @@ def _sensitivity(
     daily: DailySeries,
     params: StrategyParams,
     blacklist: tuple[tuple[datetime, datetime], ...],
+    events: tuple[datetime, ...] = (),
 ) -> dict[str, list[tuple[str, Summary]]]:
     cache: dict[int, np.ndarray] = {}
     first_day = bars.time[0].date()
@@ -215,7 +240,7 @@ def _sensitivity(
         if n_short not in cache:
             cache[n_short] = rolling_return_z(np.asarray(bars.close, dtype=np.float64), n_short)
         chosen = replace(params, z_entry=z_entry, n_short=n_short, t_max_minutes=t_max)
-        trades = run_backtest(bars, daily, chosen, blacklist, return_z=cache[n_short])
+        trades = run_backtest(bars, daily, chosen, blacklist, return_z=cache[n_short], events=events)
         return summarize(trades, first_day, last_day)
 
     z_rows: list[tuple[str, Summary]] = []
@@ -292,7 +317,7 @@ def _blacklist_rule(blackout: bool, calendar_note: str) -> str:
         return "- 事件黑名单：调用方没提供窗口时为空，报告里的基准运行不挡数据公布。"
     if calendar_note:
         return f"- {calendar_note}"
-    return "- 事件黑名单：调用方传入了开仓窗口。只挡开仓，出场照常。"
+    return "- 事件黑名单：调用方传入了窗口。公布前后各 30 分钟不再开仓，事件前强制平仓。"
 
 
 def _blackout_section(on: Summary, off: Summary | None, spread: float) -> list[str]:
@@ -317,24 +342,22 @@ def _blackout_section(on: Summary, off: Summary | None, spread: float) -> list[s
     lines = [
         "## 数据公布黑名单",
         "",
-        "基准参数不变。打开 = 公布前 15 分钟到公布后 60 分钟不再开仓。关闭 = 同一参数、没有窗口。出场两边都不挡。",
-        "每笔只付一次往返点差，毛均盈亏 = 净均盈亏 + 点差。",
+        "基准参数不变。打开 = 公布前后各 30 分钟不再开仓，且事件前按下一根开盘强制平仓。关闭 = 同一参数、没有窗口。",
+        "毛均盈亏 = 净均盈亏 + 调用方传入的点差数字。滑点已经在净盈亏里。",
         "",
         "\n".join(table),
         "",
     ]
-    if gross_on is not None and gross_on < 1.0:
-        lines.append(f"黑名单打开后，毛均盈亏是 {_num(gross_on)} 点，仍低于 1 点。这个入场停止。")
-    elif gross_on is not None:
-        lines.append(f"黑名单打开后，毛均盈亏是 {_num(gross_on)} 点。")
-    else:
+    if gross_on is None:
         lines.append("黑名单打开后没有成交，无法计算毛均盈亏。")
+    else:
+        lines.append(f"黑名单打开后，毛均盈亏是 {_num(gross_on)} 点。")
     lines.append("")
     return lines
 
 
 def _filter_table(on: Summary, off: Summary, strict: Summary) -> str:
-    header = "| 指标 | 过滤开启 | 过滤关闭 | 严格（pz≥-1） |"
+    header = "| 指标 | 宽松（pz<0） | 过滤关闭 | 严格（pz<-1） |"
     rule = "| --- | --- | --- | --- |"
     rows = [
         ("交易次数", on.trades, off.trades, strict.trades),
@@ -370,13 +393,14 @@ def _hold_section(summary: Summary, trades: list[Trade]) -> str:
     ]
     lines.extend(f"| {label} | {count} |" for label, count in hold_histogram(trades))
     lines.append("")
-    time_only = sum(trade.exit_reason == "TIME" for trade in trades)
-    reversion_only = sum(trade.exit_reason == "REVERSION" for trade in trades)
-    both = sum(trade.exit_reason == "REVERSION+TIME" for trade in trades)
-    lines.append(
-        f"只因 TIME 出场 {time_only} 笔，只因 REVERSION 出场 {reversion_only} 笔，"
-        f"同一根 bar 两者都触发 {both} 笔。"
-    )
+    counts: dict[str, int] = {}
+    for trade in trades:
+        counts[trade.exit_reason] = counts.get(trade.exit_reason, 0) + 1
+    if counts:
+        listed = "，".join(f"{reason} {count} 笔" for reason, count in sorted(counts.items()))
+        lines.append(f"出场原因：{listed}。")
+    else:
+        lines.append("没有出场。")
     share = summary.hold_30_60_share
     if summary.trades == 0:
         lines.append("样本里没有成交，无法对照 30–60 分钟这个预期。")
@@ -390,11 +414,18 @@ def _hold_section(summary: Summary, trades: list[Trade]) -> str:
 def _blotter(trades: list[Trade]) -> str:
     if not trades:
         return "没有成交。"
-    lines = [
-        "| 入场时间 | 出场时间 | 方向 | 入场价 | 出场价 | 持仓分钟 | pnl（点） | 出场原因 |",
-        "| --- | --- | --- | --- | --- | --- | --- | --- |",
-    ]
-    for trade in trades:
+    shown = trades if len(trades) <= 40 else [*trades[:20], *trades[-5:]]
+    lines = []
+    if len(shown) < len(trades):
+        lines.append(f"markdown 只列前 20 笔和后 5 笔，全部 {len(trades)} 笔在 CSV。")
+        lines.append("")
+    lines.extend(
+        [
+            "| 入场时间 | 出场时间 | 方向 | 入场价 | 出场价 | 持仓分钟 | pnl（点） | 出场原因 |",
+            "| --- | --- | --- | --- | --- | --- | --- | --- |",
+        ]
+    )
+    for trade in shown:
         lines.append(
             "| "
             + " | ".join(
@@ -430,6 +461,7 @@ def _write_trades(path: Path, trades: list[Trade]) -> None:
                 "exit_reason",
                 "entry_return_z",
                 "entry_price_z60",
+                "signal_time",
             ]
         )
         for trade in trades:
@@ -445,6 +477,7 @@ def _write_trades(path: Path, trades: list[Trade]) -> None:
                     trade.exit_reason,
                     f"{trade.entry_return_z:.6f}",
                     "" if trade.entry_price_z60 is None else f"{trade.entry_price_z60:.6f}",
+                    trade.signal_time.strftime("%Y-%m-%dT%H:%M:%S+00:00"),
                 ]
             )
 

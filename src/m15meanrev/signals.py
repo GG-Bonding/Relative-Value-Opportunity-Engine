@@ -38,6 +38,44 @@ def rolling_return_z(close: np.ndarray, window: int) -> np.ndarray:
     return z
 
 
+def rolling_atr(high: np.ndarray, low: np.ndarray, close: np.ndarray, period: int) -> np.ndarray:
+    """Simple mean of the last `period` true ranges, including the current bar.
+
+    True range starts at the second bar. A short history stays NaN. This is not Wilder ATR.
+    high/low/close at i + 1 are not read.
+    """
+    if period < 1:
+        raise ValueError("ATR period must be at least 1")
+    count = len(close)
+    atr = np.full(count, np.nan)
+    if count < period + 1 or len(high) != count or len(low) != count:
+        return atr
+    previous = close[:-1]
+    true_range = np.maximum.reduce(
+        [
+            high[1:] - low[1:],
+            np.abs(high[1:] - previous),
+            np.abs(low[1:] - previous),
+        ]
+    )
+    if len(true_range) < period:
+        return atr
+    cumulative = np.cumsum(np.where(np.isfinite(true_range), true_range, 0.0))
+    finite = np.isfinite(true_range).astype(np.int64)
+    finite_count = np.cumsum(finite)
+    window_sum = np.empty(len(true_range) - period + 1)
+    window_count = np.empty(len(true_range) - period + 1)
+    window_sum[0] = cumulative[period - 1]
+    window_count[0] = finite_count[period - 1]
+    window_sum[1:] = cumulative[period:] - cumulative[:-period]
+    window_count[1:] = finite_count[period:] - finite_count[:-period]
+    valid = window_count == period
+    means = np.full(len(window_sum), np.nan)
+    means[valid] = window_sum[valid] / period
+    atr[period : period + len(means)] = means
+    return atr
+
+
 def daily_price_z(closes: np.ndarray, window: int) -> np.ndarray:
     """Z-score of each daily close against the window ending that day. ddof=1.
 

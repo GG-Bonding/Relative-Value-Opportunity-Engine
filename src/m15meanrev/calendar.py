@@ -36,12 +36,22 @@ _INCLUDE = (
     "deposit rate",
     "monetary policy",
     "press conference",
+    "speak",
 )
-_EXCLUDE = ("speech", "speaks", "hearing", "testimony", "election", "auction", "holiday")
-_POLICY = ("bank rate", "refinancing", "deposit rate", "monetary policy", "press conference", "asset purchase")
+_EXCLUDE = ("hearing", "testimony", "election", "auction", "holiday")
+_POLICY = (
+    "bank rate",
+    "refinancing",
+    "deposit rate",
+    "monetary policy",
+    "press conference",
+    "asset purchase",
+    "speech",
+    "speaks",
+)
 _IRAN_STANDARD_FROM = "2022-09-22"
-_BEFORE = timedelta(minutes=15)
-_AFTER = timedelta(minutes=60)
+_BEFORE = timedelta(minutes=30)
+_AFTER = timedelta(minutes=30)
 
 
 @dataclass(frozen=True)
@@ -127,7 +137,7 @@ def entry_windows(
     before: timedelta = _BEFORE,
     after: timedelta = _AFTER,
 ) -> tuple[tuple[datetime, datetime], ...]:
-    """Half-open entry blackout [release − 15 minutes, release + 60 minutes)."""
+    """Half-open entry blackout [release − 30 minutes, release + 30 minutes)."""
     return tuple((stamp.astimezone(UTC) - before, stamp.astimezone(UTC) + after) for stamp in releases)
 
 
@@ -190,7 +200,7 @@ def describe_calendar(path: Path) -> str:
         "借不到钟点的那条不进黑名单；同一天另一条有钟点的公布仍然挡开仓。"
         f"覆盖 {first} UTC 至 {last} UTC。"
         "2022-09-22 之后仍标 +04:30 的钟点按 +03:30 解释，伊朗从那天起使用固定的 UTC+3:30。"
-        "开仓窗口是 [公布 − 15 分钟, 公布 + 60 分钟)。只挡开仓，出场照常。"
+        "开仓窗口是 [公布 − 30 分钟, 公布 + 30 分钟)。窗口开始前强制平掉已有持仓，成交仍是下一根开盘。"
         "缓存收到 2025-04-07。最后一条进入黑名单的公布之后，直到样本结束，黑名单是空的。"
     )
 

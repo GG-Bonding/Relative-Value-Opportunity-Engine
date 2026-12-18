@@ -85,14 +85,17 @@ def main(argv: list[str] | None = None) -> int:
     m15.add_argument("--daily")
     m15.add_argument("--output", default="artifacts/m15-meanrev-report.md")
     m15.add_argument("--trades", default="artifacts/m15-meanrev-trades.csv")
-    m15.add_argument("--z-entry", type=float, default=2.0)
-    m15.add_argument("--n-short", type=int, default=20)
+    m15.add_argument("--z-entry", type=float, default=1.8)
+    m15.add_argument("--z-exit", type=float, default=0.4)
+    m15.add_argument("--n-short", type=int, default=32)
     m15.add_argument("--t-max", type=int, default=60)
     m15.add_argument("--spread-pips", type=float, default=1.2)
-    m15.add_argument("--long-filter", choices=["on", "off", "strict"], default="on")
+    m15.add_argument("--slippage-pips", type=float, default=0.2)
+    m15.add_argument("--short-filter", choices=["loose", "strict", "off"], default="loose")
+    m15.add_argument("--allow-long", action="store_true")
     m15.add_argument("--price-side", choices=["bid", "mid"], default="bid")
     m15.add_argument("--session-start", default="07:00")
-    m15.add_argument("--session-end", default="17:00")
+    m15.add_argument("--session-end", default="15:00")
     m15.add_argument("--timestamp-is-open", action="store_true")
     m15.add_argument("--source", default="")
     m15.add_argument("--events", default="", help="CSV of release_time_utc,currency,event,timing")
@@ -420,10 +423,13 @@ def _m15_backtest(args: argparse.Namespace) -> int:
         note = "CSV 的 datetime 是 M15 开盘，读取时已加 15 分钟作为收盘。"
     params = StrategyParams(
         z_entry=args.z_entry,
+        z_exit=args.z_exit,
         n_short=args.n_short,
         t_max_minutes=args.t_max,
         spread_pips=args.spread_pips,
-        long_filter=args.long_filter,
+        slippage_pips=args.slippage_pips,
+        short_filter=args.short_filter,
+        allow_long=args.allow_long,
         price_side=args.price_side,
         session_start_minute=_clock_minute(args.session_start),
         session_end_minute=_clock_minute(args.session_end),
@@ -446,6 +452,7 @@ def _m15_backtest(args: argparse.Namespace) -> int:
         params,
         blacklist,
         calendar_note,
+        events=tuple(release.time for release in releases) if args.events else (),
     )
     print(output)
     return 0
