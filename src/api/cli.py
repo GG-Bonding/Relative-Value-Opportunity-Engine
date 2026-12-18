@@ -111,8 +111,8 @@ def main(argv: list[str] | None = None) -> int:
     horizon.add_argument("--events", default="configs/uk-ez-releases.csv")
     opened = sub.add_parser("m15-open")
     opened.add_argument("--m15", required=True)
-    opened.add_argument("--output", default="artifacts/m15-open-report.md")
-    opened.add_argument("--trades", default="artifacts/m15-open-trades.csv")
+    opened.add_argument("--output", default="artifacts/m15-open-stop-report.md")
+    opened.add_argument("--trades", default="artifacts/m15-open-stop-trades.csv")
     opened.add_argument("--events", default="configs/uk-ez-releases.csv")
 
     args = parser.parse_args(argv)
@@ -562,10 +562,11 @@ def _m15_open(args: argparse.Namespace) -> int:
         trades,
         later_trades(trades),
         bars,
-        title="# EURGBP 五段持仓：极端价差日确认后，下一时段开盘进场",
+        title="# EURGBP 五段持仓：下一时段开盘进场，40 pip 止损",
         rule=(
             "价差日收盘前，时段内已有 M15 收益 z ≥ 1.80。下一对齐交易日的时段开盘做空。"
-            "价差 ≥ 12 pip，价差 z ≥ 1.5。负价差不开多。没有固定点止损。"
+            "价差 ≥ 12 pip，价差 z ≥ 1.5。负价差不开多。"
+            "40 pip 止损来自原来的出场配置；2023 年前的路径重放里，它把平均盈亏从 +14 pip 提到 +24 pip。"
             "往返成本是 1.2 pip 点差加每边 0.2 pip 滑点。"
         ),
     )

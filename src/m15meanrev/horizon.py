@@ -287,9 +287,14 @@ def run_open_book(
             continue
         if position is not None and index >= position.fill_index:
             nxt = open_times[index + 1] if index + 1 < count else None
-            if nxt is not None and _flatten_before_event(position.entry_time, nxt, event_times) and index + 1 < count:
+            reasons: list[str] = []
+            if float(closes[index]) - position.entry_price >= chosen.stop_pips * chosen.pip:
+                reasons.append("STOP")
+            if nxt is not None and _flatten_before_event(position.entry_time, nxt, event_times):
+                reasons.append("EVENT")
+            if reasons and index + 1 < count:
                 position.exit_fill_index = index + 1
-                position.exit_reason = "EVENT"
+                position.exit_reason = "+".join(reasons)
                 continue
             if index == count - 1:
                 trades.append(

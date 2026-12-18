@@ -70,6 +70,23 @@ def test_open_book_uses_the_gap_day_confirmation_and_the_next_session_open() -> 
     assert run_open_book(flat, gaps, _params()) == []
 
 
+def test_open_book_stop_exits_before_the_horizon() -> None:
+    gaps = _gaps()
+    bars = _span(datetime(2020, 6, 8, 10, 0, tzinfo=UTC), datetime(2020, 6, 15, 12, 0, tzinfo=UTC))
+    bars.close[9] = 0.854
+    bars.open[10] = 0.854
+    # The session after entry trades 50 pips higher and stays there.
+    entry_at = datetime(2020, 6, 9, 7, 0, tzinfo=UTC)
+    for index, stamp in enumerate(bars.time):
+        if stamp > entry_at:
+            bars.close[index] = 0.90
+            bars.open[index] = 0.90
+    trades = run_open_book(bars, gaps, _params())
+    assert len(trades) == 1
+    assert "STOP" in trades[0].exit_reason
+    assert trades[0].exit_time < datetime(2020, 6, 15, tzinfo=UTC)
+
+
 def test_stop_exits_before_the_horizon() -> None:
     bars = _bars(jump=0.004, after=0.86)
     trades = run_horizon_book(bars, _gaps(), _params())
