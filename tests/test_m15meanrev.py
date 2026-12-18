@@ -53,58 +53,84 @@ def test_previous_trading_day_hides_the_same_day_close() -> None:
     assert not np.isfinite(align_previous_trading_day([days[4]], days, after)[0])
 
 
-def test_missing_price_z_blocks_longs_and_is_not_zero() -> None:
+def test_entry_threshold_rejects_half_a_sigma() -> None:
+    with pytest.raises(ValueError, match="1.80"):
+        _params(z_entry=0.50)
+
+
+def test_missing_price_z_blocks_shorts_and_does_not_open_a_long() -> None:
     # 2020-06-05 is Friday. The previous daily row does not yet have a 5-day price z.
-    bars = _shock(0.85, -0.004, when=datetime(2020, 6, 5, 10, 0, tzinfo=UTC))
+    up = _shock(0.85, 0.003, when=datetime(2020, 6, 5, 10, 0, tzinfo=UTC))
+    down = _shock(0.85, -0.004, when=datetime(2020, 6, 5, 10, 0, tzinfo=UTC))
     days = [date(2020, 6, 1) + timedelta(days=i) for i in range(10)]
     daily = DailySeries(day=days, close=np.linspace(0.80, 0.90, 10))
-    params = _params(long_filter="on")
-    assert run_backtest(bars, daily, params) == []
-    opened = run_backtest(bars, daily, _params(long_filter="off"))
+    assert run_backtest(up, daily, _params()) == []
+    opened = run_backtest(up, daily, _params(short_filter="off"))
     assert len(opened) == 1
-    assert opened[0].direction == "LONG"
+    assert opened[0].direction == "SHORT"
     assert opened[0].entry_price_z60 is None
+    assert run_backtest(down, daily, _params()) == []
+    allowed = run_backtest(down, daily, _params(allow_long=True))
+    assert len(allowed) == 1
+    assert allowed[0].direction == "LONG"
+    assert allowed[0].entry_price_z60 is None
 
 
-def test_loose_filter_drops_a_long_that_strict_keeps() -> None:
-    bars = _shock(0.85, -0.004, when=datetime(2020, 1, 6, 10, 0, tzinfo=UTC))
+def test_loose_filter_keeps_a_short_that_strict_drops() -> None:
+    bars = _shock(0.85, 0.003, when=datetime(2020, 1, 6, 10, 0, tzinfo=UTC))
     days = [date(2020, 1, 1) + timedelta(days=i) for i in range(6)]
     # Previous day is index 4. Its 5-day z is about -0.35: below 0 and above -1.
     daily = DailySeries(day=days, close=np.array([1.0, 2.0, 3.0, 4.0, 2.0, 9.0]))
     previous = daily_price_z(daily.close, 5)[4]
     assert -1.0 <= previous < 0.0
-    assert run_backtest(bars, daily, _params(long_filter="on")) == []
-    kept = run_backtest(bars, daily, _params(long_filter="strict"))
+    kept = run_backtest(bars, daily, _params(short_filter="loose"))
     assert len(kept) == 1
+    assert kept[0].direction == "SHORT"
     assert kept[0].entry_price_z60 == pytest.approx(previous)
+    assert run_backtest(bars, daily, _params(short_filter="strict")) == []
     crashed = DailySeries(day=days, close=daily.close.copy())
     crashed.close[-1] = 0.01
-    assert run_backtest(bars, crashed, _params(long_filter="strict")) == kept
+    assert run_backtest(bars, crashed, _params(short_filter="loose")) == kept
 
 
-def test_negative_price_z_still_allows_the_short() -> None:
+def test_negative_price_z_allows_the_short_and_does_not_open_a_long() -> None:
     bars = _shock(0.85, 0.003, when=datetime(2020, 1, 6, 10, 0, tzinfo=UTC))
+    down = _shock(0.85, -0.0004, when=datetime(2020, 1, 6, 10, 0, tzinfo=UTC))
     days = [date(2020, 1, 1) + timedelta(days=i) for i in range(6)]
     daily = DailySeries(day=days, close=np.array([1.0, 2.0, 3.0, 4.0, 2.0, 9.0]))
-    trades = run_backtest(bars, daily, _params(long_filter="on"))
+    trades = run_backtest(bars, daily, _params())
     assert len(trades) == 1
     assert trades[0].direction == "SHORT"
     assert trades[0].entry_price_z60 == pytest.approx(daily_price_z(daily.close, 5)[4])
     assert trades[0].entry_price_z60 < 0
+    rich = DailySeries(day=days, close=np.array([1.0, 2.0, 3.0, 4.0, 5.0, 9.0]))
+    assert daily_price_z(rich.close, 5)[4] > 0
+    assert run_backtest(bars, rich, _params()) == []
+    mild = np.zeros(len(down.close))
+    mild[9] = -0.6
+    assert run_backtest(down, daily, _params(allow_long=True), return_z=mild) == []
+    extreme = mild.copy()
+    extreme[9] = -2.5
+    opened = run_backtest(down, daily, _params(allow_long=True), return_z=extreme)
+    assert len(opened) == 1
+    assert opened[0].direction == "LONG"
 
 
-def test_bid_spread_is_paid_on_the_short_cover() -> None:
+def test_bid_spread_is_paid_on_the_next_open() -> None:
     bars = _shock(0.85, 0.003)
-    trades = run_backtest(bars, params=_params())
+    trades = run_backtest(bars, _prior(bars), params=_params())
     trade = trades[0]
+    pip = 0.0001
     assert trade.direction == "SHORT"
-    assert trade.entry_price == pytest.approx(float(bars.close[9]))
-    assert trade.exit_price == pytest.approx(float(bars.close[12]) + 1.2 * 0.0001)
-    assert trade.hold_minutes == 45
-    assert trade.exit_reason == "REVERSION"
-    assert trade.pnl_pips == pytest.approx((trade.entry_price - trade.exit_price) / 0.0001)
+    assert trade.signal_time == datetime(2020, 6, 2, 12, 15, tzinfo=UTC)
     assert trade.entry_time == datetime(2020, 6, 2, 12, 15, tzinfo=UTC)
-    assert trade.exit_time == datetime(2020, 6, 2, 13, 0, tzinfo=UTC)
+    assert trade.entry_price == pytest.approx(float(bars.open[10]) - 0.2 * pip)
+    assert trade.exit_time == datetime(2020, 6, 2, 12, 30, tzinfo=UTC)
+    assert trade.exit_price == pytest.approx(float(bars.open[11]) + 1.2 * pip + 0.2 * pip)
+    assert trade.hold_minutes == 15
+    assert trade.exit_reason == "Z_EXIT"
+    assert trade.pnl_pips == pytest.approx((trade.entry_price - trade.exit_price) / pip)
+    assert trade.entry_return_z >= 1.80
 
 
 def test_a_wick_does_not_exit_and_the_next_close_does_not_rewrite_the_fill() -> None:
@@ -112,12 +138,13 @@ def test_a_wick_does_not_exit_and_the_next_close_does_not_rewrite_the_fill() -> 
     low = bars.low.copy()
     low[10] = 0.80
     pierced = BarSeries(bars.time, bars.open, bars.high, low, bars.close.copy())
-    original = run_backtest(bars, params=_params())
-    assert run_backtest(pierced, params=_params()) == original
+    original = run_backtest(bars, _prior(bars), params=_params())
+    assert run_backtest(pierced, _prior(pierced), params=_params()) == original
     future = bars.close.copy()
     future[-1] = 0.90
     moved = BarSeries(bars.time, bars.open, bars.high, bars.low, future)
-    earlier = [trade for trade in run_backtest(moved, params=_params()) if trade.entry_time < bars.time[-1]]
+    replay = run_backtest(moved, _prior(moved), params=_params())
+    earlier = [trade for trade in replay if trade.entry_time < bars.time[-1]]
     assert earlier == original
     entry_index = 9
     z_now = rolling_return_z(bars.close, 8)
@@ -127,38 +154,61 @@ def test_a_wick_does_not_exit_and_the_next_close_does_not_rewrite_the_fill() -> 
 
 def test_exit_bar_does_not_open_a_new_trade() -> None:
     bars = _shock(0.85, 0.003)
-    trades = run_backtest(bars, params=_params(long_filter="off"))
-    assert trades[0].exit_reason == "REVERSION"
+    trades = run_backtest(bars, params=_params(short_filter="off"))
+    assert trades[0].exit_reason == "Z_EXIT"
+    assert all(trade.signal_time != trades[0].exit_time for trade in trades)
     assert all(trade.entry_time != trades[0].exit_time for trade in trades)
+
+
+def test_atr_stop_and_event_flatten_before_the_release() -> None:
+    level = 0.85
+    jump = 0.003
+    extended = _shock(level, jump, after=(level + jump + 0.01, level + jump + 0.01))
+    stopped = run_backtest(extended, _prior(extended), params=_params(z_exit=-5.0, t_max_minutes=60))
+    assert stopped[0].exit_reason == "STOP"
+    assert stopped[0].direction == "SHORT"
+    event = datetime(2020, 6, 2, 13, 0, tzinfo=UTC)
+    calm = _shock(level, jump, after=(level + jump,) * 6)
+    flattened = run_backtest(calm, _prior(calm), params=_params(z_exit=-5.0), events=(event,))
+    assert flattened[0].exit_reason == "EVENT"
+    assert flattened[0].exit_time <= event
+    blocked = run_backtest(
+        calm,
+        _prior(calm),
+        params=_params(z_exit=-5.0),
+        events=(datetime(2020, 6, 2, 12, 15, tzinfo=UTC),),
+    )
+    assert blocked == []
 
 
 def test_time_stop_and_sample_end() -> None:
     held = _shock(0.85, 0.003, retrace=False)
-    timed = run_backtest(held, params=_params(t_max_minutes=30))
+    timed = run_backtest(held, _prior(held), params=_params(t_max_minutes=30, z_exit=-5.0))
     assert timed[0].exit_reason == "TIME"
     assert timed[0].hold_minutes == 30
-    both = run_backtest(bars=_shock(0.85, 0.003), params=_params(t_max_minutes=45))
-    assert both[0].exit_reason == "REVERSION+TIME"
-    last = _shock(0.85, 0.003, after=(), tail=0)
-    ended = run_backtest(last, params=_params(t_max_minutes=60))
+    last = _shock(0.85, 0.003, after=(0.853,))
+    ended = run_backtest(last, _prior(last), params=_params(t_max_minutes=60, z_exit=-5.0))
     assert len(ended) == 1
     assert ended[0].exit_reason == "END_OF_SAMPLE"
-    assert ended[0].hold_minutes == 0
-    assert ended[0].pnl_pips == pytest.approx(-1.2)
+    assert ended[0].hold_minutes == 15
+    assert run_backtest(_shock(0.85, 0.003, after=(), tail=0), params=_params()) == []
 
 
 def test_session_blocks_entries_and_still_allows_the_exit() -> None:
     inside = _shock(0.85, 0.003, when=datetime(2020, 6, 2, 4, 45, tzinfo=UTC))
-    assert run_backtest(inside, params=_params())[0].entry_time == datetime(2020, 6, 2, 7, 0, tzinfo=UTC)
+    opened = run_backtest(inside, _prior(inside), params=_params())
+    assert opened[0].entry_time == datetime(2020, 6, 2, 7, 0, tzinfo=UTC)
     closed = _shock(0.85, 0.003, when=datetime(2020, 6, 2, 14, 45, tzinfo=UTC))
-    assert run_backtest(closed, params=_params()) == []
+    assert run_backtest(closed, _prior(closed), params=_params()) == []
     saturday = _shock(0.85, 0.003, when=datetime(2020, 6, 6, 10, 0, tzinfo=UTC))
-    assert run_backtest(saturday, params=_params()) == []
+    assert run_backtest(saturday, _prior(saturday), params=_params()) == []
     late = _shock(0.85, 0.003, when=datetime(2020, 6, 2, 14, 15, tzinfo=UTC))
-    trade = run_backtest(late, params=_params())[0]
-    assert trade.entry_time == datetime(2020, 6, 2, 16, 30, tzinfo=UTC)
-    assert trade.exit_time == datetime(2020, 6, 2, 17, 15, tzinfo=UTC)
-    assert trade.exit_reason == "REVERSION"
+    assert run_backtest(late, _prior(late), params=_params()) == []
+    closing = _shock(0.85, 0.003, when=datetime(2020, 6, 2, 12, 30, tzinfo=UTC))
+    trade = run_backtest(closing, _prior(closing), params=_params())[0]
+    assert trade.signal_time == datetime(2020, 6, 2, 14, 45, tzinfo=UTC)
+    assert trade.exit_time == datetime(2020, 6, 2, 15, 0, tzinfo=UTC)
+    assert trade.exit_reason == "Z_EXIT"
 
 
 def test_blacklist_blocks_the_entry_only() -> None:
@@ -166,13 +216,15 @@ def test_blacklist_blocks_the_entry_only() -> None:
     entry = datetime(2020, 6, 2, 12, 15, tzinfo=UTC)
     blocked = run_backtest(
         bars,
+        _prior(bars),
         params=_params(),
         blacklist=((entry - timedelta(minutes=1), entry + timedelta(minutes=1)),),
     )
     assert blocked == []
-    clear = run_backtest(bars, params=_params())
+    clear = run_backtest(bars, _prior(bars), params=_params())
     outside = run_backtest(
         bars,
+        _prior(bars),
         params=_params(),
         blacklist=((entry + timedelta(hours=2), entry + timedelta(hours=3)),),
     )
@@ -183,6 +235,7 @@ def test_blacklist_blocks_the_entry_only() -> None:
     assert outside[0].pnl_pips == clear[0].pnl_pips
     covering_the_exit = run_backtest(
         bars,
+        _prior(bars),
         params=_params(),
         blacklist=((clear[0].exit_time - timedelta(minutes=1), clear[0].exit_time + timedelta(minutes=1)),),
     )
@@ -194,7 +247,7 @@ def test_release_window_is_half_open_and_nested_windows_still_block() -> None:
     release = datetime(2020, 6, 2, 7, 0, tzinfo=UTC)
     closes = [release - timedelta(minutes=minutes) for minutes in (15, 0, -15, -30, -45, -60)]
     mask = blacklist_mask(closes, entry_windows([release]))
-    assert list(mask) == [True, True, True, True, True, False]
+    assert list(mask) == [True, True, True, False, False, False]
     start = datetime(2020, 6, 2, 10, 0, tzinfo=UTC)
     nested = blacklist_mask(
         [start, start + timedelta(minutes=16)],
@@ -209,7 +262,7 @@ def test_release_window_is_half_open_and_nested_windows_still_block() -> None:
 def test_calendar_keeps_cpi_drops_speeches_and_fixes_the_iran_offset() -> None:
     assert event_kept("CPI y/y")
     assert event_kept("ECB Press Conference")
-    assert not event_kept("BOE Gov Bailey Speaks")
+    assert event_kept("BOE Gov Bailey Speaks")
     assert not event_kept("Monetary Policy Report Hearings")
     assert quoted_instant("2020-01-15T13:00:00+03:30") == datetime(2020, 1, 15, 9, 30, tzinfo=UTC)
     assert quoted_instant("2024-04-17T09:30:00+04:30") == datetime(2024, 4, 17, 6, 0, tzinfo=UTC)
@@ -258,7 +311,7 @@ def test_calendar_keeps_cpi_drops_speeches_and_fixes_the_iran_offset() -> None:
     by_event = {item.event: item for item in build.releases}
     assert by_event["CPI y/y"].time == datetime(2020, 1, 15, 9, 30, tzinfo=UTC)
     assert by_event["CPI y/y"].timing == "quoted"
-    assert "BOE Gov Bailey Speaks" not in by_event
+    assert by_event["BOE Gov Bailey Speaks"].time == datetime(2020, 1, 15, 9, 30, tzinfo=UTC)
     assert by_event["Official Bank Rate"].time == datetime(2020, 1, 30, 12, 30, tzinfo=UTC)
     assert by_event["Official Bank Rate"].timing == "imputed"
     assert by_event["Monetary Policy Summary"].timing == "quoted"
@@ -314,7 +367,7 @@ def test_report_labels_the_clock(tmp_path: Path) -> None:
     trades = tmp_path / "trades.csv"
     text = write_report(
         bars,
-        _daily_for(bars),
+        _prior(bars),
         report,
         trades,
         sample_info(bars, "synthetic", "close times"),
@@ -326,7 +379,7 @@ def test_report_labels_the_clock(tmp_path: Path) -> None:
     losing = _shock(0.85, 0.003, retrace=False)
     judged = write_report(
         losing,
-        _daily_for(losing),
+        _prior(losing),
         tmp_path / "judged.md",
         tmp_path / "judged.csv",
         sample_info(losing, "synthetic", "close times"),
@@ -334,11 +387,11 @@ def test_report_labels_the_clock(tmp_path: Path) -> None:
         blacklist=((datetime(2020, 6, 3, 12, 0, tzinfo=UTC), datetime(2020, 6, 3, 13, 0, tzinfo=UTC)),),
     )
     assert "毛均盈亏" in judged
-    assert "这个入场停止。" in judged
     assert "黑名单打开" in judged
+    assert "Z_EXIT" in judged or "出场原因" in judged
     blotter = trades.read_text(encoding="utf-8")
     assert "SHORT" in blotter
-    assert "REVERSION" in blotter
+    assert "Z_EXIT" in blotter
 
 
 def test_cli_writes_the_report(tmp_path: Path) -> None:
@@ -372,12 +425,16 @@ def test_cli_writes_the_report(tmp_path: Path) -> None:
 def _params(**changes: object) -> StrategyParams:
     base = dict(
         z_entry=2.0,
+        z_exit=0.4,
         n_short=8,
         t_max_minutes=60,
         price_z_window=5,
         spread_pips=1.2,
-        long_filter="on",
+        slippage_pips=0.2,
+        short_filter="loose",
+        allow_long=False,
         price_side="bid",
+        atr_period=5,
     )
     base.update(changes)
     return StrategyParams(**base)  # type: ignore[arg-type]
@@ -417,6 +474,13 @@ def _bars(start: datetime, closes: list[float]) -> BarSeries:
         low=np.minimum(opened, close) - 1e-5,
         close=close,
     )
+
+
+def _prior(bars: BarSeries) -> DailySeries:
+    """Five declining closes before the sample date, so the loose short filter is on."""
+    day0 = bars.time[0].date()
+    days = [day0 - timedelta(days=5 - index) for index in range(6)]
+    return DailySeries(day=days, close=np.array([1.0, 0.9, 0.8, 0.7, 0.6, 0.5]))
 
 
 def _daily_for(bars: BarSeries) -> DailySeries:

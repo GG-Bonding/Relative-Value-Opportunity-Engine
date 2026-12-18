@@ -1,4 +1,6 @@
 ﻿// EURGBP M15 return-z mirror mean reversion, for the MetaTrader 5 Strategy Tester.
+// This EA is the older fine-grid mirror book. It is not the short-only
+// return-z >= 1.80 book implemented in src/m15meanrev.
 // Parameters are the fine-grid book: return z 0.50, previous-UTC-day price z 0.10,
 // window 300 closed M15 bars, take profit 0.38%, stop 0.46%, hold 13137 minutes.
 // The return z is the just-closed M15 bar. Price z uses the last M15 close of each
