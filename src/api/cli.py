@@ -99,6 +99,21 @@ def main(argv: list[str] | None = None) -> int:
     m15.add_argument("--timestamp-is-open", action="store_true")
     m15.add_argument("--source", default="")
     m15.add_argument("--events", default="", help="CSV of release_time_utc,currency,event,timing")
+    distance = sub.add_parser("m15-distance")
+    distance.add_argument("--m15", required=True)
+    distance.add_argument("--output", default="artifacts/m15-distance-report.md")
+    distance.add_argument("--trades", default="artifacts/m15-distance-trades.csv")
+    distance.add_argument("--events", default="configs/uk-ez-releases.csv")
+    horizon = sub.add_parser("m15-horizon")
+    horizon.add_argument("--m15", required=True)
+    horizon.add_argument("--output", default="artifacts/m15-horizon-report.md")
+    horizon.add_argument("--trades", default="artifacts/m15-horizon-trades.csv")
+    horizon.add_argument("--events", default="configs/uk-ez-releases.csv")
+    opened = sub.add_parser("m15-open")
+    opened.add_argument("--m15", required=True)
+    opened.add_argument("--output", default="artifacts/m15-open-rate-report.md")
+    opened.add_argument("--trades", default="artifacts/m15-open-rate-trades.csv")
+    opened.add_argument("--events", default="configs/uk-ez-releases.csv")
 
     args = parser.parse_args(argv)
     if args.command == "mechanisms":
@@ -107,6 +122,12 @@ def main(argv: list[str] | None = None) -> int:
         return _m15_fetch(args)
     if args.command == "m15-backtest":
         return _m15_backtest(args)
+    if args.command == "m15-distance":
+        return _m15_distance(args)
+    if args.command == "m15-horizon":
+        return _m15_horizon(args)
+    if args.command == "m15-open":
+        return _m15_open(args)
     config = load_config(Path(args.config))
     if args.command == "ingest":
         if args.laboratory and args.jin10:
@@ -456,6 +477,117 @@ def _m15_backtest(args: argparse.Namespace) -> int:
     )
     print(output)
     return 0
+
+
+def _m15_distance(args: argparse.Namespace) -> int:
+    import pickle
+    from datetime import UTC
+
+    import httpx
+
+    from forward.official_rates import download_de2y, download_uk2y_history
+    from m15meanrev.calendar import load_events
+    from m15meanrev.distance import DistanceParams, later_trades, run_distance_book
+    from m15meanrev.distance_report import write_distance_report
+    from m15meanrev.load import daily_from_m15, load_bars
+    from m15meanrev.residual import walk_forward_gaps
+
+    bars = load_bars(Path(args.m15))
+    cache = Path("/tmp/eurgbp-rates")
+    uk_path = cache / "uk2y.pkl"
+    de_path = cache / "de2y.pkl"
+    if uk_path.exists() and de_path.exists():
+        uk = pickle.loads(uk_path.read_bytes())
+        de = pickle.loads(de_path.read_bytes())
+    else:
+        with httpx.Client(
+            timeout=180.0,
+            follow_redirects=True,
+            headers={"User-Agent": "relative-value-engine"},
+        ) as client:
+            uk = download_uk2y_history(client)
+            de = download_de2y(client)
+    gaps = walk_forward_gaps(daily_from_m15(bars), uk, de)
+    events = tuple(release.time.astimezone(UTC) for release in load_events(Path(args.events))) if args.events else ()
+    trades = run_distance_book(bars, gaps, DistanceParams(), events)
+    text = write_distance_report(Path(args.output), Path(args.trades), trades, later_trades(trades), bars, gaps)
+    print(text)
+    return 0
+
+
+def _m15_horizon(args: argparse.Namespace) -> int:
+    import pickle
+    from datetime import UTC
+
+    import httpx
+
+    from forward.official_rates import download_de2y, download_uk2y_history
+    from m15meanrev.calendar import load_events
+    from m15meanrev.horizon import HorizonParams, later_trades, run_horizon_book
+    from m15meanrev.horizon_report import write_horizon_report
+    from m15meanrev.load import daily_from_m15, load_bars
+    from m15meanrev.residual import walk_forward_gaps
+
+    bars = load_bars(Path(args.m15))
+    uk, de = _rate_curves(httpx, pickle, download_uk2y_history, download_de2y)
+    gaps = walk_forward_gaps(daily_from_m15(bars), uk, de)
+    events = tuple(release.time.astimezone(UTC) for release in load_events(Path(args.events))) if args.events else ()
+    trades = run_horizon_book(bars, gaps, HorizonParams(), events)
+    text = write_horizon_report(Path(args.output), Path(args.trades), trades, later_trades(trades), bars)
+    print(text)
+    return 0
+
+
+def _m15_open(args: argparse.Namespace) -> int:
+    import pickle
+    from datetime import UTC
+
+    import httpx
+
+    from forward.official_rates import download_de2y, download_uk2y_history
+    from m15meanrev.calendar import load_events
+    from m15meanrev.horizon import HorizonParams, later_trades, run_open_book
+    from m15meanrev.horizon_report import write_horizon_report
+    from m15meanrev.load import daily_from_m15, load_bars
+    from m15meanrev.residual import walk_forward_gaps
+
+    bars = load_bars(Path(args.m15))
+    uk, de = _rate_curves(httpx, pickle, download_uk2y_history, download_de2y)
+    gaps = walk_forward_gaps(daily_from_m15(bars), uk, de)
+    rates = {day: float(uk[day]) - float(de[day]) for day in gaps.day if day in uk and day in de}
+    events = tuple(release.time.astimezone(UTC) for release in load_events(Path(args.events))) if args.events else ()
+    trades = run_open_book(bars, gaps, HorizonParams(), events, rates=rates)
+    text = write_horizon_report(
+        Path(args.output),
+        Path(args.trades),
+        trades,
+        later_trades(trades),
+        bars,
+        title="# EURGBP 五段持仓：30% 止盈，利差收窄认错",
+        rule=(
+            "入场与上一本相同：价差日已有 M15 收益 z ≥ 1.80，下一时段开盘做空，"
+            "价差 ≥ 12 pip，价差 z ≥ 1.5。负价差不开多。"
+            "止盈是价差收回 30%。UK2Y−DE2Y 比进场时收窄超过 0.25 个点，下一根开盘认错。"
+            "曲线要到伦敦 18:00 才算已知。40 pip 止损和第五个对齐交易日仍在。"
+            "往返成本是 1.2 pip 点差加每边 0.2 pip 滑点。"
+        ),
+    )
+    print(text)
+    return 0
+
+
+def _rate_curves(httpx, pickle, download_uk, download_de):
+    cache = Path("/tmp/eurgbp-rates")
+    uk_path = cache / "uk2y.pkl"
+    de_path = cache / "de2y.pkl"
+    if uk_path.exists() and de_path.exists():
+        return pickle.loads(uk_path.read_bytes()), pickle.loads(de_path.read_bytes())
+    with httpx.Client(
+        timeout=180.0,
+        follow_redirects=True,
+        headers={"User-Agent": "relative-value-engine"},
+    ) as client:
+        return download_uk(client), download_de(client)
 
 
 def _clock_minute(value: str) -> int:
