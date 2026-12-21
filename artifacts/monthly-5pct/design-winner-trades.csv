@@ -1,0 +1,2 @@
+symbol,rule,signal_time,entry_time,entry_price,exit_time,exit_price,pnl,note
+ETHUSDT,buy_hold_design_winner,2019-12-31,2020-01-01,129.353740,2025-12-31,2967.182540,21.938514,Held through 2023-2025. Entry was the first 2020 open. Exit cost is charged at the 2025-12-31 close.
